@@ -4,6 +4,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import os
+import re
 from emergency_call import trigger_emergency_call, build_emergency_twiml, build_911_twiml
 from triage_db import (
     log_event, create_registration, get_registration, update_registration,
@@ -184,8 +185,12 @@ INSTANT_RED_FLAG_PATHWAYS = {
     "blackout_cardiac",
 }
 
-HEADACHE_INITIAL = "On a scale of 1 to 10, how severe is this headache?"
+HEADACHE_INITIAL = "On a scale of 1 to 10, how severe has this headache been at its worst?"
 HEADACHE_BRANCH_Q = "Is this the worst headache you have ever had, or did it come on suddenly like an explosion or thunderclap?"
+# Below this rating the patient is asked only about sudden onset; at or above it
+# (or when no clear number is given) the fuller question above is asked.
+HEADACHE_RATING_CUTOFF = 7
+HEADACHE_SUDDEN_Q = "Did this headache start suddenly, reaching its worst within about a minute?"
 HEADACHE_SAH_QUESTIONS = ["Do you have any neck stiffness or pain on bending your neck forward?", "Do you have sensitivity to light or does light make it worse?", "Do you have any fever, confusion, or feel unusually drowsy?", "Did the headache reach maximum intensity within seconds to a couple of minutes?", "Do you have any nausea or vomiting with this headache?", "Have you had any recent illness, infection, or been around anyone unwell?"]
 HEADACHE_MIGRAINE_QUESTIONS = ["Is the pain on one side of your head or both sides?", "Do you have any visual disturbances, flashing lights, or blind spots before the headache?", "Do you have nausea or sensitivity to light and sound?", "Have you had headaches like this before?", "Have you taken any pain relief and did it help?", "Do you have any neck stiffness or fever alongside this headache?"]
 
@@ -363,8 +368,46 @@ def resolve_pathway(symptom_key: str, current_pathway: Optional[str]) -> str:
         return current_pathway
     return {"headache": "headache_sah", "chest pain": "chest pain_cardiac", "blackout": "blackout_cardiac", "dysuria": "dysuria_uti"}.get(symptom_key, symptom_key)
 
+def parse_headache_rating(answer: str) -> Optional[int]:
+    """The patient's 1-10 rating, or None when it is not clear (then the fuller question is asked)."""
+    text = (answer or "").lower().strip()
+    if "worst" in text:
+        return None
+    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    word = re.fullmatch(r"(?:about |around |maybe )?([a-z]+)(?: out of (?:10|ten))?[.!]?", text)
+    if word and word.group(1) in words:
+        return words[word.group(1)]
+    text = re.sub(r"scale of 1 to 10|out of (?:10|ten)|/\s*10", " ", text)
+    numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", text)]
+    if not numbers or any(n < 1 or n > 10 for n in numbers):
+        return None
+    return int(max(numbers))
+
+def headache_branch_question(all_answers) -> str:
+    for entry in reversed(list(all_answers or [])):
+        if entry.question == HEADACHE_INITIAL:
+            rating = parse_headache_rating(entry.answer)
+            if rating is not None and rating < HEADACHE_RATING_CUTOFF:
+                return HEADACHE_SUDDEN_Q
+            break
+    return HEADACHE_BRANCH_Q
+
+def is_sudden_onset(answer: str) -> bool:
+    text = (answer or "").lower().replace("\u2019", "'").strip()
+    # Drop denials such as "not sudden" or "it didn't come on suddenly" before looking for the word.
+    text = re.sub(r"\b(?:not|no|never|wasn't|wasnt|didn't|didnt|nothing)\s+(?:\w+\s+){0,3}?(?:sudden\w*|thunderclap|explosi\w+|instant\w*)", " ", text)
+    if re.search(r"sudden|thunderclap|explo[sd]|instant|all at once|within (?:a |one )?(?:minute|second)|in seconds", text):
+        return True
+    if re.match(r"(?:yes|yeah|yep|yup|correct|definitely|absolutely)\b", text):
+        return True
+    if re.search(r"gradual|slow", text) or re.match(r"(?:no|nope|nah|not)\b", text):
+        return False
+    return is_affirmative(text)
+
 def determine_branch(symptom_key: str, answer: str, question: str) -> Optional[str]:
     answer_lower = answer.lower()
+    if symptom_key == "headache" and HEADACHE_SUDDEN_Q in question:
+        return "headache_sah" if is_sudden_onset(answer) else "headache_migraine"
     if symptom_key == "headache" and HEADACHE_BRANCH_Q in question:
         return "headache_sah" if (is_affirmative(answer) or any(w in answer_lower for w in ["worst", "thunderclap", "sudden", "explosion", "never had", "10", "worst ever"])) else "headache_migraine"
     if symptom_key == "chest pain" and CHEST_BRANCH_Q in question:
@@ -375,7 +418,9 @@ def determine_branch(symptom_key: str, answer: str, question: str) -> Optional[s
         return "dysuria_uti" if (is_affirmative(answer) or any(w in answer_lower for w in ["frequency", "urgency", "lower abdomen", "bladder", "keep going toilet"])) else "dysuria_sti"
     return None
 
-def get_branch_question(symptom_key: str) -> Optional[str]:
+def get_branch_question(symptom_key: str, all_answers=None) -> Optional[str]:
+    if symptom_key == "headache":
+        return headache_branch_question(all_answers)
     return {"headache": HEADACHE_BRANCH_Q, "chest pain": CHEST_BRANCH_Q, "blackout": BLACKOUT_BRANCH_Q, "dysuria": DYSURIA_BRANCH_Q}.get(symptom_key)
 
 def get_initial_question(symptom_key: str) -> Optional[str]:
@@ -443,7 +488,7 @@ def _triage_logic(symptom: SymptomInput) -> dict:
     if has_initial and idx == 1:
         current_question = get_initial_question(symptom_key) or ""
     elif has_branch and idx == (2 if has_initial else 1):
-        current_question = get_branch_question(symptom_key) or ""
+        current_question = get_branch_question(symptom_key, all_answers) or ""
     elif offset < idx <= offset + NUM_UNIVERSAL:
         u_idx = idx - offset - 1
         if 0 <= u_idx < NUM_UNIVERSAL:
@@ -472,17 +517,17 @@ def _triage_logic(symptom: SymptomInput) -> dict:
         b_pathway = resolve_pathway(symptom_key, current_pathway)
         b_rf, b_rl = check_red_flags(all_answers, b_pathway)
         b_rfm = red_flag_messages.get(b_pathway) if b_rf else None
-        return {"symptom_type": symptom_key, "question_index": 2, "phase": "triage", "next_question": get_branch_question(symptom_key), "red_flag": b_rf, "red_flag_message": b_rfm, "risk_level": b_rl, "detected_symptoms": detected_symptoms, "triaged_symptoms": triaged_symptoms, "current_pathway": current_pathway, "transition_message": None, "differential_diagnoses": []}
+        return {"symptom_type": symptom_key, "question_index": 2, "phase": "triage", "next_question": get_branch_question(symptom_key, all_answers), "red_flag": b_rf, "red_flag_message": b_rfm, "risk_level": b_rl, "detected_symptoms": detected_symptoms, "triaged_symptoms": triaged_symptoms, "current_pathway": current_pathway, "transition_message": None, "differential_diagnoses": []}
 
     if not current_pathway and has_branch:
-        branch_q = get_branch_question(symptom_key)
+        branch_q = get_branch_question(symptom_key, all_answers)
         branch_answer = None
         for entry in all_answers:
             if branch_q and (branch_q in entry.question or entry.question in branch_q):
                 branch_answer = entry.answer
                 break
         if branch_answer is None:
-            return {"symptom_type": symptom_key, "question_index": idx + 1, "phase": "triage", "next_question": get_branch_question(symptom_key), "red_flag": False, "red_flag_message": None, "risk_level": "low", "detected_symptoms": detected_symptoms, "triaged_symptoms": triaged_symptoms, "current_pathway": None, "transition_message": None, "differential_diagnoses": []}
+            return {"symptom_type": symptom_key, "question_index": idx + 1, "phase": "triage", "next_question": get_branch_question(symptom_key, all_answers), "red_flag": False, "red_flag_message": None, "risk_level": "low", "detected_symptoms": detected_symptoms, "triaged_symptoms": triaged_symptoms, "current_pathway": None, "transition_message": None, "differential_diagnoses": []}
         new_pathway = determine_branch(symptom_key, branch_answer, branch_q)
         if new_pathway:
             current_pathway = new_pathway
