@@ -103,6 +103,15 @@ try:
 except Exception as e:
     print(f"[main] escalation engine not started: {e}")
 
+# -- AI SYMPTOM SUGGESTIONS (patient confirms; isolated module) ----------------
+# If ai_suggest.py is missing or fails to load, the rest of the app still starts.
+# Off until the Railway variable ENABLE_AI_SUGGEST is set to "true".
+try:
+    from ai_suggest import router as ai_suggest_router
+    app.include_router(ai_suggest_router)
+except Exception as e:
+    print(f"[main] ai suggestions module not loaded: {e}")
+
 class AnswerEntry(BaseModel):
     question: str
     answer: str
